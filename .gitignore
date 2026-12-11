@@ -67,8 +67,8 @@ coverage/
 *.sln
 *.sw?
 
-# Local Database Storage
-data/
+# Local Database Storage (anchored to repo root so src/data/ is never ignored)
+/data/
 
 # AI Studio internal artifacts
 .aistudio/

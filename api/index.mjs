@@ -5961,11 +5961,100 @@ async function handleGeminiProxy(req, res) {
 }
 
 // src/api/vercel.ts
-function normalizeVercelRequest(req) {
-  const rawQuery = { ...req.query || {} };
+var MAX_BODY_BYTES = 4 * 1024 * 1024;
+function readQueryFromRequest(req) {
+  const parsedUrl = new URL(req.url || "/api", "http://localhost");
+  const merged = {};
+  for (const [key, value] of parsedUrl.searchParams.entries()) {
+    const existing = merged[key];
+    if (existing === void 0) {
+      merged[key] = value;
+    } else if (Array.isArray(existing)) {
+      existing.push(value);
+    } else {
+      merged[key] = [existing, value];
+    }
+  }
+  try {
+    if (req.query && typeof req.query === "object") {
+      for (const [key, value] of Object.entries(req.query)) {
+        if (typeof value === "string" || Array.isArray(value)) {
+          merged[key] = value;
+        }
+      }
+    }
+  } catch {
+  }
+  return { query: merged, pathname: parsedUrl.pathname };
+}
+async function readJsonBodyIfNeeded(req) {
+  try {
+    const existing = req.body;
+    if (existing !== void 0) {
+      if (Buffer.isBuffer(existing)) {
+        const text = existing.toString("utf8").trim();
+        if (!text) return {};
+        try {
+          return JSON.parse(text);
+        } catch {
+          return text;
+        }
+      }
+      if (typeof existing === "string") {
+        const text = existing.trim();
+        if (!text) return {};
+        try {
+          return JSON.parse(text);
+        } catch {
+          return existing;
+        }
+      }
+      return existing;
+    }
+  } catch {
+  }
+  const method = (req.method || "GET").toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    return void 0;
+  }
+  if (typeof req.on !== "function" || req.readableEnded) {
+    return void 0;
+  }
+  const chunks = [];
+  let totalBytes = 0;
+  await new Promise((resolve, reject) => {
+    req.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        reject(new Error("Request payload exceeds maximum 4MB limit."));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => resolve());
+    req.on("error", (err) => reject(err));
+  });
+  if (chunks.length === 0) return void 0;
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return void 0;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+function normalizeVercelRequest(req, parsedBody) {
+  const { query: rawQuery, pathname } = readQueryFromRequest(req);
   const pathParam = rawQuery.__path;
   delete rawQuery.__path;
-  const subPath = Array.isArray(pathParam) ? pathParam.join("/") : pathParam || "";
+  let subPath = Array.isArray(pathParam) ? pathParam.join("/") : pathParam || "";
+  if (!subPath && pathname.startsWith("/api/")) {
+    const candidate = pathname.slice("/api/".length).replace(/^\/+/, "");
+    if (candidate && candidate !== "index" && candidate !== "index.mjs") {
+      subPath = candidate;
+    }
+  }
   const cleanSubPath = String(subPath).replace(/^\/+/, "");
   const searchParams = new URLSearchParams();
   for (const [key, value] of Object.entries(rawQuery)) {
@@ -5978,24 +6067,57 @@ function normalizeVercelRequest(req) {
   const qs = searchParams.toString();
   const normalizedPath = cleanSubPath ? `/api/${cleanSubPath}` : "/api";
   const normalizedUrl = qs ? `${normalizedPath}?${qs}` : normalizedPath;
-  req.query = rawQuery;
-  req.originalUrl = normalizedUrl;
-  req.url = normalizedUrl;
+  const setProp = (prop, value) => {
+    try {
+      Object.defineProperty(req, prop, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true
+      });
+    } catch {
+    }
+  };
+  setProp("query", rawQuery);
+  setProp("originalUrl", normalizedUrl);
+  setProp("url", normalizedUrl);
+  if (parsedBody !== void 0) {
+    setProp("body", parsedBody);
+  }
   return req;
 }
+function normalizeVercelResponse(res) {
+  if (typeof res.status !== "function") {
+    res.status = (code) => {
+      res.statusCode = code;
+      return res;
+    };
+  }
+  if (typeof res.json !== "function") {
+    res.json = (data) => {
+      if (!res.headersSent) {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+      }
+      res.end(JSON.stringify(data));
+      return res;
+    };
+  }
+  return res;
+}
 async function handler(req, res) {
+  const apiRes = normalizeVercelResponse(res);
   if (req.method?.toUpperCase() === "OPTIONS") {
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
-    res.setHeader(
+    apiRes.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
+    apiRes.setHeader(
       "Access-Control-Allow-Headers",
       "Content-Type, Authorization, X-Client-Instance-Id, X-Admin-Key"
     );
-    return res.status(204).end();
+    return apiRes.status(204).end();
   }
-  const apiReq = normalizeVercelRequest(req);
-  const apiRes = res;
-  const cleanPath = (apiReq.originalUrl || apiReq.url || "").split("?")[0].replace(/\/+$/, "");
   try {
+    const parsedBody = await readJsonBodyIfNeeded(req);
+    const apiReq = normalizeVercelRequest(req, parsedBody);
+    const cleanPath = (apiReq.originalUrl || apiReq.url || "").split("?")[0].replace(/\/+$/, "");
     if (cleanPath === "/api/health") {
       return await handleHealthCheck(apiReq, apiRes);
     }
